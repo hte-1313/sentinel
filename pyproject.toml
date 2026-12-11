@@ -1,0 +1,152 @@
+# Sentinel — Distributed Predictive Infrastructure Analytics
+# Central Python project configuration
+
+# --------------------------------------------------
+# Build system
+# --------------------------------------------------
+
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+# --------------------------------------------------
+# Project metadata
+# --------------------------------------------------
+
+[project]
+name = "sentinel-platform"
+version = "0.1.0.dev0"
+description = "A distributed, fault-tolerant data platform for predictive infrastructure analytics."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+keywords = [
+    "data-engineering",
+    "distributed-computing",
+    "distributed-systems",
+    "stream-processing",
+    "statistical-modelling",
+    "predictive-analytics",
+    "observability",
+    "fault-tolerance",
+    "uncertainty-quantification",
+    "resource-optimisation",
+]
+
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Distributed Computing",
+    "Operating System :: OS Independent",
+]
+
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/hte-1313/sentinel"
+Repository = "https://github.com/hte-1313/sentinel"
+Issues = "https://github.com/hte-1313/sentinel/issues"
+
+# --------------------------------------------------
+# Development dependencies
+# --------------------------------------------------
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "ruff",
+    "mypy",
+    "build",
+]
+
+# --------------------------------------------------
+# Package discovery
+# --------------------------------------------------
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["sentinel*"]
+namespaces = false
+
+# --------------------------------------------------
+# Automated testing
+# --------------------------------------------------
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+]
+
+markers = [
+    "unit: isolated unit tests",
+    "integration: component integration tests",
+    "performance: computational performance tests",
+    "distributed: distributed infrastructure tests",
+]
+
+# --------------------------------------------------
+# Code coverage
+# --------------------------------------------------
+
+[tool.coverage.run]
+source = ["sentinel"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+precision = 2
+
+# --------------------------------------------------
+# Linting and code quality
+# --------------------------------------------------
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # Code style errors
+    "W",    # Code style warnings
+    "F",    # Python errors
+    "I",    # Import organisation
+    "B",    # Common programming bugs
+    "UP",   # Modern Python syntax
+    "SIM",  # Code simplification
+    "C4",   # Comprehension optimisation
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+# --------------------------------------------------
+# Static type checking
+# --------------------------------------------------
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+pretty = true
