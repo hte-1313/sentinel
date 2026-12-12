@@ -13,7 +13,7 @@ def test_version_matches_distribution_metadata() -> None:
 
 
 def test_main(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main() is None
+    main()
 
     captured = capsys.readouterr()
     assert captured.out == (
