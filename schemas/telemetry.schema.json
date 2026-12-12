@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sentinel Telemetry Event v1",
+  "description": "One infrastructure telemetry sample for a host and service over a measurement interval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "schema_version",
+    "timestamp",
+    "host_id",
+    "service",
+    "interval_seconds",
+    "cpu_usage",
+    "memory_usage",
+    "network_in_mbps",
+    "network_out_mbps",
+    "request_count",
+    "response_time_ms",
+    "error_rate"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique event identifier, retained when an event is retried."
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z(?![\\s\\S])",
+      "description": "End of the measurement interval in UTC, with a Z suffix."
+    },
+    "host_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "interval_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Duration of the measurement interval in seconds."
+    },
+    "cpu_usage": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Mean host CPU utilisation as a percentage of total CPU capacity."
+    },
+    "memory_usage": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Mean host memory utilisation as a percentage of total memory capacity."
+    },
+    "network_in_mbps": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Mean inbound host network throughput in megabits per second."
+    },
+    "network_out_mbps": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Mean outbound host network throughput in megabits per second."
+    },
+    "request_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Number of service requests completed on the host during the interval, including failed requests."
+    },
+    "response_time_ms": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "Mean response time of completed requests in milliseconds. Null when no requests complete."
+    },
+    "error_rate": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Fraction of completed requests that failed. Null when no requests complete."
+    }
+  },
+  "if": {
+    "properties": {
+      "request_count": {
+        "const": 0
+      }
+    },
+    "required": ["request_count"]
+  },
+  "then": {
+    "properties": {
+      "response_time_ms": {
+        "type": "null"
+      },
+      "error_rate": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "response_time_ms": {
+        "type": "number"
+      },
+      "error_rate": {
+        "type": "number"
+      }
+    }
+  }
+}
