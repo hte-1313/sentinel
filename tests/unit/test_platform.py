@@ -17,8 +17,7 @@ def test_main(capsys: pytest.CaptureFixture[str]) -> None:
 
     captured = capsys.readouterr()
     assert captured.out == (
-        f"Sentinel v{__version__}\n"
-        "Distributed Predictive Infrastructure Analytics\n"
+        f"Sentinel v{__version__}\nDistributed Predictive Infrastructure Analytics\n"
     )
     assert captured.err == ""
 
@@ -33,8 +32,7 @@ def test_module_execution() -> None:
     )
 
     assert result.stdout == (
-        f"Sentinel v{__version__}\n"
-        "Distributed Predictive Infrastructure Analytics\n"
+        f"Sentinel v{__version__}\nDistributed Predictive Infrastructure Analytics\n"
     )
     assert result.stderr == ""
 
