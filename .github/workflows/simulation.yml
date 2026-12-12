@@ -1,0 +1,146 @@
+name: Telemetry Simulation
+
+on:
+  workflow_dispatch:
+    inputs:
+      event_count:
+        description: Number of telemetry events
+        type: choice
+        required: true
+        default: "10000"
+        options:
+          - "1000"
+          - "10000"
+          - "100000"
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EVENT_COUNT: ${{ inputs.event_count }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install Sentinel and schema validator
+        run: python -m pip install . "jsonschema[format]==4.26.0"
+
+      - name: Generate and validate telemetry
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from datetime import datetime, timedelta
+          from pathlib import Path
+          from time import perf_counter
+
+          from jsonschema import Draft202012Validator
+
+          count = int(os.environ["EVENT_COUNT"])
+          if count not in {1000, 10000, 100000}:
+              raise ValueError("Unsupported event count")
+
+          output = Path("simulation-output")
+          output.mkdir(exist_ok=True)
+          dataset = output / "telemetry.jsonl"
+          start = "2026-01-01T00:00:00Z"
+          command = [
+              sys.executable, "-m", "sentinel.simulation.cli",
+              "--run-id", "00000000-0000-4000-8000-000000000001",
+              "--start", start,
+              "--intervals", str(count),
+              "--seed", "42",
+              "--interval-seconds", "10",
+          ]
+
+          began = perf_counter()
+          with dataset.open("wb") as stream:
+              subprocess.run(command, stdout=stream, check=True, timeout=120)
+          elapsed = perf_counter() - began
+
+          with dataset.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          with tempfile.TemporaryFile() as replay:
+              subprocess.run(command, stdout=replay, check=True, timeout=120)
+              replay.seek(0)
+              if hashlib.file_digest(replay, "sha256").hexdigest() != digest:
+                  raise ValueError("Simulation output is not reproducible")
+
+          schema = json.loads(Path("schemas/telemetry.schema.json").read_text())
+          Draft202012Validator.check_schema(schema)
+          validator = Draft202012Validator(
+              schema, format_checker=Draft202012Validator.FORMAT_CHECKER
+          )
+          ids = set()
+          cpu_sum = memory_sum = 0.0
+          requests = idle = rows = 0
+          timestamp = datetime.fromisoformat(start)
+
+          with dataset.open(encoding="utf-8") as stream:
+              for line in stream:
+                  event = json.loads(line)
+                  validator.validate(event)
+                  json.dumps(event, allow_nan=False)
+                  if event["event_id"] in ids:
+                      raise ValueError("Duplicate event identifier")
+                  ids.add(event["event_id"])
+                  timestamp += timedelta(seconds=10)
+                  if datetime.fromisoformat(event["timestamp"]) != timestamp:
+                      raise ValueError("Unexpected event timestamp")
+                  if event["interval_seconds"] != 10:
+                      raise ValueError("Unexpected measurement interval")
+                  cpu_sum += event["cpu_usage"]
+                  memory_sum += event["memory_usage"]
+                  requests += event["request_count"]
+                  idle += int(event["request_count"] == 0)
+                  rows += 1
+
+          if rows != count:
+              raise ValueError(f"Expected {count} events, received {rows}")
+
+          report = {
+              "commit": os.environ["GITHUB_SHA"],
+              "python_version": sys.version.split()[0],
+              "events": rows,
+              "schema_valid": True,
+              "reproducible": True,
+              "generation_seconds": round(elapsed, 6),
+              "events_per_second": round(rows / elapsed, 2),
+              "dataset_bytes": dataset.stat().st_size,
+              "sha256": digest,
+              "mean_cpu_percent": round(cpu_sum / rows, 3),
+              "mean_memory_percent": round(memory_sum / rows, 3),
+              "total_requests": requests,
+              "idle_intervals": idle,
+          }
+          text = json.dumps(report, indent=2, allow_nan=False)
+          (output / "report.json").write_text(text + "\n", encoding="utf-8")
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Sentinel simulation results\n\n```json\n" + text + "\n```\n")
+          PY
+
+      - name: Upload simulation results
+        uses: actions/upload-artifact@v7
+        with:
+          name: sentinel-simulation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: simulation-output/
+          if-no-files-found: error
+          retention-days: 1
