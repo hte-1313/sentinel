@@ -1,0 +1,102 @@
+name: Kafka Integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docker-compose.yml
+      - .github/workflows/kafka.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - docker-compose.yml
+      - .github/workflows/kafka.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kafka:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: sentinel-kafka-ci
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Start Kafka and wait for readiness
+        run: docker compose up --detach --wait --wait-timeout 180
+
+      - name: Verify message delivery and persistence
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          kafka() {
+            local tool="$1"
+            shift
+            timeout 60s docker compose exec -T kafka "/opt/kafka/bin/${tool}.sh" "$@"
+          }
+
+          broker=kafka:19092
+          topic=sentinel-smoke
+          expected="$RUNNER_TEMP/kafka-expected.txt"
+          actual="$RUNNER_TEMP/kafka-actual.txt"
+
+          timeout 5s bash -c '</dev/tcp/127.0.0.1/9092'
+
+          kafka kafka-topics --bootstrap-server "$broker" --create \
+            --topic "$topic" --partitions 3 --replication-factor 1
+
+          description=$(kafka kafka-topics --bootstrap-server "$broker" \
+            --describe --topic "$topic")
+          printf '%s\n' "$description"
+          grep -Eq 'PartitionCount:[[:space:]]*3([[:space:]]|$)' <<< "$description"
+          grep -Eq 'ReplicationFactor:[[:space:]]*1([[:space:]]|$)' <<< "$description"
+
+          printf 'host-001\t%s\n' alpha beta gamma > "$expected"
+          kafka kafka-console-producer --bootstrap-server "$broker" \
+            --topic "$topic" --sync --command-property acks=all \
+            --command-property enable.idempotence=true \
+            --reader-property parse.key=true < "$expected"
+
+          verify_messages() {
+            kafka kafka-get-offsets --bootstrap-server "$broker" \
+              --topic "$topic" --time -1 | awk -F: '
+                { total += $3; active += ($3 > 0) }
+                END { exit !(NR == 3 && total == 3 && active == 1) }
+              '
+
+            kafka kafka-console-consumer --bootstrap-server "$broker" \
+              --topic "$topic" --group "$1" --from-beginning \
+              --max-messages 3 --timeout-ms 30000 \
+              --formatter-property print.key=true > "$actual"
+            diff -u "$expected" "$actual"
+          }
+
+          verify_messages sentinel-smoke-before
+          before=$(docker compose ps -q kafka)
+          docker compose up --detach --force-recreate --wait --wait-timeout 180
+          after=$(docker compose ps -q kafka)
+          test -n "$before"
+          test -n "$after"
+          test "$before" != "$after"
+          verify_messages sentinel-smoke-after
+
+          printf '%s\n' 'Kafka delivery and persistence checks passed.'
+
+      - name: Show broker logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Remove test infrastructure
+        if: always()
+        run: docker compose down --volumes --remove-orphans
