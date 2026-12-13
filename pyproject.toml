@@ -45,7 +45,9 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 
-dependencies = []
+dependencies = [
+    "confluent-kafka==2.16.2",
+]
 
 [project.urls]
 Homepage = "https://github.com/hte-1313/sentinel"
