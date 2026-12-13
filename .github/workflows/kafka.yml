@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - docker-compose.yml
+      - scripts/provision_topics.sh
       - .github/workflows/kafka.yml
   pull_request:
     branches: [main]
     paths:
       - docker-compose.yml
+      - scripts/provision_topics.sh
       - .github/workflows/kafka.yml
   workflow_dispatch:
 
@@ -29,13 +31,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate Compose configuration
-        run: docker compose config --quiet
+      - name: Validate infrastructure configuration
+        run: |
+          docker compose config --quiet
+          bash -n scripts/provision_topics.sh
 
       - name: Start Kafka and wait for readiness
         run: docker compose up --detach --wait --wait-timeout 180
 
-      - name: Verify message delivery and persistence
+      - name: Verify provisioning, delivery and persistence
         shell: bash
         run: |
           set -euo pipefail
@@ -47,32 +51,33 @@ jobs:
           }
 
           broker=kafka:19092
-          topic=sentinel-smoke
+          topic=sentinel.telemetry.v1
+          pattern='sentinel\.telemetry\.v1'
           expected="$RUNNER_TEMP/kafka-expected.txt"
           actual="$RUNNER_TEMP/kafka-actual.txt"
+          drift_log="$RUNNER_TEMP/kafka-drift.txt"
 
-          timeout 5s bash -c '</dev/tcp/127.0.0.1/9092'
-
-          kafka kafka-topics --bootstrap-server "$broker" --create \
-            --topic "$topic" --partitions 3 --replication-factor 1
-
-          description=$(kafka kafka-topics --bootstrap-server "$broker" \
-            --describe --topic "$topic")
-          printf '%s\n' "$description"
-          grep -Eq 'PartitionCount:[[:space:]]*3([[:space:]]|$)' <<< "$description"
-          grep -Eq 'ReplicationFactor:[[:space:]]*1([[:space:]]|$)' <<< "$description"
-
-          printf 'host-001\t%s\n' alpha beta gamma > "$expected"
-          kafka kafka-console-producer --bootstrap-server "$broker" \
-            --topic "$topic" --sync --command-property acks=all \
-            --command-property enable.idempotence=true \
-            --reader-property parse.key=true < "$expected"
+          topic_id() {
+            kafka kafka-topics --bootstrap-server "$broker" --describe --topic "$pattern" |
+              awk -F '\t' -v topic="$topic" '
+                $1 == "Topic: " topic {
+                  for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^TopicId: /) {
+                      sub(/^TopicId: /, "", $i)
+                      print $i
+                    }
+                  }
+                }
+              '
+          }
 
           verify_messages() {
             kafka kafka-get-offsets --bootstrap-server "$broker" \
-              --topic "$topic" --time -1 | awk -F: '
+              --topic "$pattern" --time -1 | awk -F: -v topic="$topic" '
+                NF != 3 || $1 != topic || $2 !~ /^[012]$/ ||
+                $3 !~ /^[0-9]+$/ || seen[$2]++ { exit 1 }
                 { total += $3; active += ($3 > 0) }
-                END { exit !(NR == 3 && total == 3 && active == 1) }
+                END { if (NR != 3 || total != 3 || active != 1) exit 1 }
               '
 
             kafka kafka-console-consumer --bootstrap-server "$broker" \
@@ -82,16 +87,51 @@ jobs:
             diff -u "$expected" "$actual"
           }
 
-          verify_messages sentinel-smoke-before
+          timeout 5s bash -c '</dev/tcp/127.0.0.1/9092'
+          bash scripts/provision_topics.sh
+          original_id=$(topic_id)
+          [[ "$original_id" =~ ^[A-Za-z0-9_-]{22}$ ]]
+
+          printf 'host-001\t%s\n' alpha beta gamma > "$expected"
+          kafka kafka-console-producer --bootstrap-server "$broker" \
+            --topic "$topic" --sync --command-property acks=all \
+            --command-property enable.idempotence=true \
+            --reader-property parse.key=true < "$expected"
+          verify_messages sentinel-before
+
+          bash scripts/provision_topics.sh
+          current_id=$(topic_id)
+          test "$original_id" = "$current_id"
+          verify_messages sentinel-reprovisioned
+
+          kafka kafka-configs --bootstrap-server "$broker" \
+            --entity-type topics --entity-name "$topic" \
+            --alter --add-config retention.ms=1209600000
+
+          status=0
+          bash scripts/provision_topics.sh > "$drift_log" 2>&1 || status=$?
+          cat "$drift_log"
+          test "$status" -eq 1
+          grep -Fxq 'Unexpected topic configuration: expected retention.ms=604800000' "$drift_log"
+
+          kafka kafka-configs --bootstrap-server "$broker" \
+            --entity-type topics --entity-name "$topic" \
+            --alter --add-config retention.ms=604800000
+          bash scripts/provision_topics.sh
+
           before=$(docker compose ps -q kafka)
           docker compose up --detach --force-recreate --wait --wait-timeout 180
           after=$(docker compose ps -q kafka)
           test -n "$before"
           test -n "$after"
           test "$before" != "$after"
-          verify_messages sentinel-smoke-after
 
-          printf '%s\n' 'Kafka delivery and persistence checks passed.'
+          bash scripts/provision_topics.sh
+          current_id=$(topic_id)
+          test "$original_id" = "$current_id"
+          verify_messages sentinel-after
+
+          printf '%s\n' 'Kafka provisioning, delivery and persistence checks passed.'
 
       - name: Show broker logs on failure
         if: failure()
