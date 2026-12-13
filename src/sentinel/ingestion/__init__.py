@@ -1,0 +1,1 @@
+"""Reliable infrastructure telemetry ingestion."""
