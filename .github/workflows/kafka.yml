@@ -5,13 +5,21 @@ on:
     branches: [main]
     paths:
       - docker-compose.yml
+      - pyproject.toml
+      - schemas/**
+      - src/sentinel/**
       - scripts/provision_topics.sh
+      - tests/integration/**
       - .github/workflows/kafka.yml
   pull_request:
     branches: [main]
     paths:
       - docker-compose.yml
+      - pyproject.toml
+      - schemas/**
+      - src/sentinel/**
       - scripts/provision_topics.sh
+      - tests/integration/**
       - .github/workflows/kafka.yml
   workflow_dispatch:
 
@@ -30,6 +38,19 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Sentinel and development dependencies
+        run: python -m pip install ".[dev]"
+
+      - name: Check dependency consistency
+        run: python -m pip check
 
       - name: Validate infrastructure configuration
         run: |
@@ -132,6 +153,12 @@ jobs:
           verify_messages sentinel-after
 
           printf '%s\n' 'Kafka provisioning, delivery and persistence checks passed.'
+
+      - name: Run Python Kafka integration tests
+        timeout-minutes: 5
+        env:
+          SENTINEL_KAFKA_BOOTSTRAP_SERVERS: "127.0.0.1:9092"
+        run: python -m pytest tests/integration/test_kafka.py -v
 
       - name: Show broker logs on failure
         if: failure()
