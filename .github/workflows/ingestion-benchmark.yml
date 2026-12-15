@@ -1,0 +1,286 @@
+name: Ingestion Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_events:
+        description: Largest event count per measured trial
+        type: choice
+        required: true
+        default: "10000"
+        options:
+          - "1000"
+          - "10000"
+          - "100000"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: sentinel-benchmark
+      MAX_EVENTS: ${{ inputs.max_events }}
+      SENTINEL_KAFKA_BOOTSTRAP_SERVERS: "127.0.0.1:9092"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Sentinel
+        run: python -m pip install .
+
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Start Kafka and provision telemetry topic
+        shell: bash
+        run: |
+          docker compose config --quiet
+          docker compose up --detach --wait --wait-timeout 180
+          bash scripts/provision_topics.sh
+
+      - name: Execute and verify ingestion benchmarks
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import platform
+          import statistics
+          import subprocess
+          import sys
+          from datetime import UTC, datetime
+          from itertools import zip_longest
+          from pathlib import Path
+          from time import monotonic
+          from uuid import NAMESPACE_URL, uuid5
+
+          from confluent_kafka import Consumer, TopicPartition, libversion, version
+
+          from sentinel.ingestion.producer import TELEMETRY_TOPIC, publish_telemetry
+          from sentinel.simulation.generator import generate_telemetry
+
+          sizes = (1000, 10000, 100000)
+          maximum = int(os.environ["MAX_EVENTS"])
+          if maximum not in sizes:
+              raise ValueError("Unsupported benchmark size")
+
+          broker = os.environ["SENTINEL_KAFKA_BOOTSTRAP_SERVERS"]
+          hosts = ("host-005", "host-003", "host-001")
+          partitions = tuple(range(len(hosts)))
+          start = datetime(2026, 1, 1, tzinfo=UTC)
+          repetitions = 3
+          output = Path("benchmark-output")
+          output.mkdir(exist_ok=True)
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def watermarks(client):
+              return {
+                  p: client.get_watermark_offsets(
+                      TopicPartition(TELEMETRY_TOPIC, p), timeout=10, cached=False
+                  )
+                  for p in partitions
+              }
+
+          def trial(client, count, repetition):
+              run_id = uuid5(NAMESPACE_URL, f"sentinel/benchmark/{count}/{repetition}")
+              base, extra = divmod(count, len(partitions))
+              counts = {p: base + int(p < extra) for p in partitions}
+
+              def stream(p):
+                  return generate_telemetry(
+                      run_id=run_id, host_id=hosts[p], service="api",
+                      start=start, intervals=counts[p], seed=42 + p,
+                  )
+
+              before = watermarks(client)
+              events = (
+                  event for batch in zip_longest(*(stream(p) for p in partitions))
+                  for event in batch if event is not None
+              )
+              began = monotonic()
+              delivery = publish_telemetry(events, bootstrap_servers=broker)
+              publish_wall = monotonic() - began
+              require(delivery.enqueued == delivery.acknowledged == count,
+                      "Producer acknowledgement count mismatch")
+              require(delivery.failed == delivery.unconfirmed == 0,
+                      "Producer reported incomplete delivery")
+              require(delivery.elapsed_seconds > 0 and publish_wall > 0,
+                      "Invalid publication timing")
+
+              after = watermarks(client)
+              for p in partitions:
+                  low, high = after[p]
+                  require(low <= before[p][1], f"Retention gap in partition {p}")
+                  require(high - before[p][1] == counts[p],
+                          f"Unexpected offset increase in partition {p}")
+
+              expected = {p: stream(p) for p in partitions}
+              received = dict.fromkeys(partitions, 0)
+              seen = set()
+              payload_bytes = 0
+              began = monotonic()
+              deadline = began + 120.0
+              client.assign([
+                  TopicPartition(TELEMETRY_TOPIC, p, before[p][1])
+                  for p in partitions
+              ])
+              try:
+                  while len(seen) < count:
+                      remaining = deadline - monotonic()
+                      require(remaining > 0, f"Consumer timed out at {len(seen)}/{count}")
+                      message = client.poll(min(1.0, remaining))
+                      if message is None:
+                          continue
+                      require(message.error() is None, str(message.error()))
+                      p = message.partition()
+                      require(message.topic() == TELEMETRY_TOPIC and p in received,
+                              "Unexpected topic or partition")
+                      require(received[p] < counts[p], "Unexpected additional record")
+                      require(message.offset() == before[p][1] + received[p],
+                              "Unexpected message offset")
+                      event = next(expected[p])
+                      key = json.dumps([event["host_id"], event["service"]],
+                                       separators=(",", ":")).encode("utf-8")
+                      payload = json.dumps(event, allow_nan=False,
+                                           separators=(",", ":")).encode("utf-8")
+                      require(message.key() == key, "Partition key mismatch")
+                      require(message.value() == payload, "Telemetry payload mismatch")
+                      require(event["event_id"] not in seen, "Duplicate event identifier")
+                      seen.add(event["event_id"])
+                      received[p] += 1
+                      payload_bytes += len(payload)
+              finally:
+                  client.unassign()
+
+              verify_seconds = monotonic() - began
+              require(received == counts, "Partition record counts mismatch")
+              require(watermarks(client) == after, "Topic changed during verification")
+              result = {
+                  "run_id": str(run_id), "events": count, "repetition": repetition,
+                  "enqueued": delivery.enqueued, "acknowledged": delivery.acknowledged,
+                  "failed": delivery.failed, "unconfirmed": delivery.unconfirmed,
+                  "verified": len(seen), "partition_counts": received,
+                  "payload_bytes": payload_bytes,
+                  "producer_seconds": delivery.elapsed_seconds,
+                  "acknowledged_events_per_second": delivery.events_per_second,
+                  "publish_wall_seconds": publish_wall,
+                  "verification_seconds": verify_seconds,
+              }
+              print(json.dumps(result, allow_nan=False), flush=True)
+              return result
+
+          client = Consumer({
+              "bootstrap.servers": broker,
+              "group.id": "sentinel-benchmark-verifier",
+              "enable.auto.commit": False,
+              "enable.auto.offset.store": False,
+              "auto.offset.reset": "error",
+              "allow.auto.create.topics": False,
+          })
+          try:
+              metadata = client.list_topics(timeout=10)
+              topic = metadata.topics.get(TELEMETRY_TOPIC)
+              require(topic is not None, "Telemetry topic not provisioned")
+              require(topic.error is None, str(topic.error))
+              require(set(topic.partitions) == set(partitions), "Unexpected partition count")
+              require(all(low == high == 0 for low, high in watermarks(client).values()),
+                      "Benchmark requires a fresh, empty topic")
+              warmup = trial(client, 300, 0)
+              results = [
+                  trial(client, count, repetition)
+                  for count in sizes if count <= maximum
+                  for repetition in range(1, repetitions + 1)
+              ]
+          finally:
+              client.close()
+
+          aggregates = []
+          for count in sizes:
+              if count > maximum:
+                  continue
+              rates = [r["acknowledged_events_per_second"] for r in results
+                       if r["events"] == count]
+              aggregates.append({
+                  "events": count, "repetitions": len(rates),
+                  "median_events_per_second": statistics.median(rates),
+                  "min_events_per_second": min(rates),
+                  "max_events_per_second": max(rates),
+              })
+
+          container_id = subprocess.check_output(
+              ["docker", "compose", "ps", "-q", "kafka"], text=True
+          ).strip()
+          image_id = subprocess.check_output(
+              ["docker", "inspect", "--format", "{{.Image}}", container_id], text=True
+          ).strip()
+          report = {
+              "commit": os.environ["GITHUB_SHA"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "python_version": sys.version.split()[0],
+              "kafka_client_version": version()[0],
+              "librdkafka_version": libversion()[0],
+              "kafka_image_id": image_id,
+              "runner_os": platform.platform(),
+              "logical_cpus": os.cpu_count(),
+              "topic": TELEMETRY_TOPIC, "partitions": len(partitions),
+              "replication_factor": 1, "warmup": warmup,
+              "trials": results, "summary": aggregates,
+              "measured_events": sum(r["events"] for r in results),
+              "all_records_verified": True,
+          }
+          (output / "report.json").write_text(
+              json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+          )
+          lines = [
+              "## Sentinel ingestion benchmark",
+              "",
+              "| Events per trial | Repetitions | Median events/s | Min | Max |",
+              "|---:|---:|---:|---:|---:|",
+          ]
+          for row in aggregates:
+              lines.append(
+                  f'| {row["events"]:,} | {row["repetitions"]} | '
+                  f'{row["median_events_per_second"]:,.2f} | '
+                  f'{row["min_events_per_second"]:,.2f} | '
+                  f'{row["max_events_per_second"]:,.2f} |'
+              )
+          lines.extend(["", f'All {report["measured_events"]:,} measured events verified.',
+                        "Warm-up excluded. Single broker, three partitions."])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          print("Kafka ingestion benchmarks passed.", flush=True)
+          PY
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v7
+        with:
+          name: sentinel-ingestion-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-output/report.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Show broker logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Remove benchmark infrastructure
+        if: always()
+        run: docker compose down --volumes --remove-orphans
