@@ -30,5 +30,40 @@ services:
       retries: 10
       start_period: 30s
 
+  flink-jobmanager:
+    image: flink:2.2.2-scala_2.12-java17
+    profiles: [flink]
+    command: jobmanager
+    ports:
+      - "127.0.0.1:8081:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        rest.address: flink-jobmanager
+        rest.bind-address: 0.0.0.0
+        jobmanager.memory.process.size: 1024m
+        parallelism.default: 2
+    healthcheck:
+      test: ["CMD", "wget", "--no-proxy", "--quiet", "--timeout=5", "--tries=1", "--output-document=/dev/null", "http://127.0.0.1:8081/overview"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
+      start_period: 30s
+
+  flink-taskmanager:
+    image: flink:2.2.2-scala_2.12-java17
+    profiles: [flink]
+    command: taskmanager
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        rest.address: flink-jobmanager
+        taskmanager.memory.process.size: 1536m
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 2
+
 volumes:
   kafka-data:
